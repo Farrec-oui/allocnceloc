@@ -1,0 +1,1027 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AllocNCE — Mettre à jour une allocation</title>
+<style>
+  :root { --primary:#2F5C9E; --primary-h:#254A80; --text:#1B1B19; --muted:#6B6B66;
+          --surface:#F5F4F1; --border:rgba(0,0,0,.15); }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+         background:var(--surface); color:var(--text); font-size:14px; line-height:1.5; }
+  .wrap { max-width:680px; margin:0 auto; padding:32px 20px 64px; }
+  header { display:flex; align-items:center; gap:12px; margin-bottom:8px; }
+  .logo { width:40px; height:40px; border-radius:10px; background:var(--primary); color:#fff;
+          display:flex; align-items:center; justify-content:center; font-size:19px; }
+  h1 { font-size:19px; margin:0; font-weight:600; }
+  .sub { font-size:12px; color:var(--muted); margin:2px 0 0; }
+  .card { background:#fff; border:1px solid var(--border); border-radius:12px; padding:20px; margin-top:20px; }
+  .field { margin-bottom:18px; }
+  label { display:block; font-size:13px; font-weight:600; margin-bottom:2px; }
+  .hint { font-size:11.5px; color:var(--muted); margin:0 0 8px; }
+  .req { color:#C0392B; }
+  input[type=file] { width:100%; font-size:12.5px; padding:9px; background:var(--surface);
+                     border:1px dashed var(--border); border-radius:8px; cursor:pointer; }
+  button { width:100%; padding:12px; font-size:14px; font-weight:600; color:#fff; background:var(--primary);
+           border:0; border-radius:8px; cursor:pointer; margin-top:4px; }
+  button:hover:not(:disabled) { background:var(--primary-h); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  #log { margin-top:18px; font-size:12.5px; white-space:pre-wrap; font-family:ui-monospace,Menlo,monospace; }
+  .ok { color:#1E6B34; } .err { color:#B02A2A; } .warn { color:#8A6100; }
+  .swatch { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:5px;
+            vertical-align:middle; border:1px solid rgba(0,0,0,.2); }
+  .note { font-size:12px; color:var(--muted); background:#fff; border:1px solid var(--border);
+          border-left:3px solid var(--primary); border-radius:8px; padding:12px 14px; margin-top:20px; }
+  code { background:var(--surface); padding:1px 4px; border-radius:3px; font-size:11.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">↻</div>
+    <div>
+      <h1>Mettre à jour une allocation</h1>
+      <p class="sub">AllocNCE · autonome · aucun serveur requis</p>
+    </div>
+  </header>
+
+  <div class="card">
+    <div class="field">
+      <label>Allocation existante <span class="req">*</span></label>
+      <p class="hint">Le .docx produit par le premier fichier (ou par l’outil)</p>
+      <input type="file" id="fOld" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+    </div>
+    <div class="field">
+      <label>Nouvelle allocation <span class="req">*</span></label>
+      <p class="hint">Le PDF EasyJet mis à jour — ou un .docx</p>
+      <input type="file" id="fNew" accept=".pdf,.docx">
+    </div>
+    <div class="field">
+      <label>PDF allocation de la veille</label>
+      <p class="hint">Optionnel — remplit la colonne Night Stop du tableau J/J+1</p>
+      <input type="file" id="fPrev" accept="application/pdf">
+    </div>
+    <button id="go" disabled>Chargement de la librairie PDF…</button>
+    <div id="log"></div>
+  </div>
+
+  <p class="note">
+    Les changements sont surlignés d’une nouvelle couleur à chaque mise à jour
+    (jaune → vert → cyan → rose), les surlignages précédents étant conservés.
+    Un changement d’immatriculation seul ne surligne que l’immatriculation ;
+    un changement de rotation surligne la ligne entière. Les vols disparus sont
+    listés en fin de document sous <code>CNL</code>.
+  </p>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+/* =====================================================================
+   AllocNCE — mise à jour autonome
+   Reprend le noyau du fichier 1 et y ajoute la lecture d’un .docx,
+   la comparaison entre deux allocations et la détection des annulations.
+   ===================================================================== */
+
+const log = (msg, cls = "") => {
+  const el = document.getElementById("log");
+  el.innerHTML += `<div class="${cls}">${msg}</div>`;
+};
+const clearLog = () => { document.getElementById("log").innerHTML = ""; };
+
+/* ---------------------------------------------------------------------
+   1. Écriture ZIP (méthode « stored ») — un .docx est une archive ZIP.
+      Évite toute dépendance à une librairie de compression.
+   --------------------------------------------------------------------- */
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function makeZip(entries) {
+  const enc = new TextEncoder();
+  const local = [], central = [];
+  let offset = 0;
+
+  for (const e of entries) {
+    const name = enc.encode(e.name);
+    const data = typeof e.data === "string" ? enc.encode(e.data) : e.data;
+    const crc = crc32(data), size = data.length;
+
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true);
+    lh.setUint16(6, 0, true);  lh.setUint16(8, 0, true);
+    lh.setUint16(10, 0, true); lh.setUint16(12, 0, true);
+    lh.setUint32(14, crc, true); lh.setUint32(18, size, true); lh.setUint32(22, size, true);
+    lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+    local.push(new Uint8Array(lh.buffer), name, data);
+
+    const cd = new DataView(new ArrayBuffer(46));
+    cd.setUint32(0, 0x02014b50, true); cd.setUint16(4, 20, true); cd.setUint16(6, 20, true);
+    cd.setUint32(16, crc, true); cd.setUint32(20, size, true); cd.setUint32(24, size, true);
+    cd.setUint16(28, name.length, true); cd.setUint32(42, offset, true);
+    central.push(new Uint8Array(cd.buffer), name);
+
+    offset += 30 + name.length + size;
+  }
+
+  const centralSize = central.reduce((n, c) => n + c.length, 0);
+  const eocd = new DataView(new ArrayBuffer(22));
+  eocd.setUint32(0, 0x06054b50, true);
+  eocd.setUint16(8, entries.length, true); eocd.setUint16(10, entries.length, true);
+  eocd.setUint32(12, centralSize, true);   eocd.setUint32(16, offset, true);
+
+  const all = [...local, ...central, new Uint8Array(eocd.buffer)];
+  const out = new Uint8Array(all.reduce((n, a) => n + a.length, 0));
+  let p = 0; for (const a of all) { out.set(a, p); p += a.length; }
+  return out;
+}
+
+/* ---------------------------------------------------------------------
+   2. Construction du document OOXML
+   --------------------------------------------------------------------- */
+
+const CM = 567;               // 1 cm en twips
+const SEPARATOR = "*".repeat(58);
+const HDR_GRAY = "D9D9D9";
+const COLOR_MAP = ["yellow", "green", "cyan", "magenta"];  // = WD_COLOR_INDEX côté python
+
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                            .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+function run(text, { size = 9, hl = null, bold = false, red = false, underline = false } = {}) {
+  let rPr = `<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="${size * 2}"/><w:szCs w:val="${size * 2}"/>`;
+  if (bold) rPr += "<w:b/>";
+  if (red) rPr += '<w:color w:val="FF0000"/>';
+  if (underline) rPr += '<w:u w:val="single"/>';
+  if (hl) rPr += `<w:highlight w:val="${hl}"/>`;
+  return `<w:r><w:rPr>${rPr}</w:rPr><w:t xml:space="preserve">${esc(text)}</w:t></w:r>`;
+}
+
+const PPR = '<w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>';
+
+function para(runs) {
+  const body = Array.isArray(runs) ? runs.join("") : runs;
+  return `<w:p>${PPR}${body || ""}</w:p>`;
+}
+
+const paraText = (text = "", opts = {}) => para(text === "" ? "" : run(text, opts));
+
+function cell(text, width, { bold = false, centered = false, fill = null } = {}) {
+  const shd = fill ? `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>` : "";
+  const jc = centered ? '<w:jc w:val="center"/>' : "";
+  const pPr = `<w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>${jc}</w:pPr>`;
+  return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${shd}</w:tcPr>`
+       + `<w:p>${pPr}${run(text, { bold })}</w:p></w:tc>`;
+}
+
+function table(widths, rows) {
+  const borders = ["top", "left", "bottom", "right", "insideH", "insideV"]
+    .map((e) => `<w:${e} w:val="single" w:sz="4" w:space="0" w:color="000000"/>`).join("");
+  const grid = widths.map((w) => `<w:gridCol w:w="${w}"/>`).join("");
+  return `<w:tbl><w:tblPr><w:tblBorders>${borders}</w:tblBorders></w:tblPr>`
+       + `<w:tblGrid>${grid}</w:tblGrid>${rows.join("")}</w:tbl>`;
+}
+
+const tRow = (cells) => `<w:tr>${cells.join("")}</w:tr>`;
+
+/* ---------------------------------------------------------------------
+   3. Formatage des lignes de vol  (= docx_generator.py)
+   --------------------------------------------------------------------- */
+
+const stripColon = (t) => (t || "").replace(":", "");
+
+function flightLine(f) {
+  const capacity = f.capacity ?? "";
+  const crew = f.crew_str || f.crew || "";
+  let line = [f.date, f.flt_no, f.dep, f.arr, stripColon(f.std), stripColon(f.sta),
+              f.ac_reg, f.ac_type, String(capacity), String(f.pax), crew].join(" ");
+  if (f.captain) line += " " + f.captain.slice(0, 8);
+  return line;
+}
+
+function flightLineSplit(f) {
+  const prefix = [f.date, f.flt_no, f.dep, f.arr, stripColon(f.std), stripColon(f.sta)].join(" ") + " ";
+  const capacity = f.capacity ?? "";
+  const crew = f.crew_str || f.crew || "";
+  let suffix = " " + [f.ac_type, String(capacity), String(f.pax), crew].join(" ");
+  if (f.captain) suffix += " " + f.captain.slice(0, 8);
+  return [prefix, f.ac_reg, suffix];
+}
+
+function paraFlight(f, hl) {
+  if (!hl) return para(run(flightLine(f)));
+  if (!hl.partial) return para(run(flightLine(f), { hl: hl.color }));
+  const [pre, immat, suf] = flightLineSplit(f);
+  return para([run(pre), run(immat, { hl: hl.color }), run(suf)]);
+}
+
+const paraAcLabel = (text) => para(run(text, { bold: true, red: true, underline: true }));
+const paraCrewChange = () => para(run("Crew change", { red: true, underline: true }));
+
+function paraLegend() {
+  return para([
+    run("En surbrillance les modifications apportées aux précédents envois "),
+    run(" ", { hl: "yellow" }),
+  ]);
+}
+
+/* ---------------------------------------------------------------------
+   4. Parsing du PDF d'allocation  (= pdf_parser.py)
+   --------------------------------------------------------------------- */
+
+const FLIGHT_RE = new RegExp(
+  "^(\\d{2}\\.\\d{2})\\s+" +          // date
+  "([A-Z]{2,3}\\d{4})\\s+" +         // flt_no
+  "([A-Z]{3})\\s+" +                 // dep
+  "([A-Z]{3})\\s+" +                 // arr
+  "(\\d{2}:\\d{2})\\s+" +            // std
+  "(?:(\\d{2}:\\d{2})\\s+)?" +       // etd
+  "(\\d{2}:\\d{2})\\s+" +            // sta
+  "(?:(\\d{2}:\\d{2})\\s+)?" +       // eta
+  "(3(?:19|20|21))\\s+" +            // ac_type
+  "([A-Z]{1,2}-[A-Z0-9]+)\\s+" +     // ac_reg
+  "(\\d+)\\s+" +                     // pax
+  "(FC-\\d+\\s*/\\s*CC-\\d+)" +      // crew
+  "(?:\\s+(\\d+))?" +                // dh
+  "(?:\\s+(.+))?$"                   // captain
+);
+const CAPTAIN_CONT_RE = /^[A-Z][A-Z\s\-*()]+$/;
+const HEADER_RE = /^DATE\s+FLT/;
+
+function cleanCaptain(raw) {
+  if (!raw) return null;
+  const s = raw.trim().replace(/\*+$/, "").trim();
+  return s || null;
+}
+
+/** Reconstruit les lignes de texte d'une page à partir des items pdf.js.
+ *  Les items sont regroupés par ordonnée, triés par abscisse, puis
+ *  concaténés — avec un espace seulement si l'écart le justifie, sinon
+ *  un même token se retrouverait coupé en deux. */
+function itemsToLines(items) {
+  const rows = new Map();
+  for (const it of items) {
+    if (!it.str) continue;
+    const x = it.transform[4], y = Math.round(it.transform[5] * 2) / 2;
+    let key = null;
+    for (const k of rows.keys()) if (Math.abs(k - y) < 2.5) { key = k; break; }
+    if (key === null) { key = y; rows.set(key, []); }
+    rows.get(key).push({ x, w: it.width || 0, s: it.str });
+  }
+  const ys = [...rows.keys()].sort((a, b) => b - a);   // haut → bas
+  return ys.map((y) => {
+    const parts = rows.get(y).sort((a, b) => a.x - b.x);
+    let line = "", prevEnd = null;
+    for (const p of parts) {
+      if (prevEnd !== null && p.x - prevEnd > 0.8) line += " ";
+      line += p.s;
+      prevEnd = p.x + p.w;
+    }
+    return line;
+  });
+}
+
+function parseEasyjetAllocation(pages) {
+  const flights = [];
+  for (const lines of pages) {
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || HEADER_RE.test(line)) continue;
+
+      const m = FLIGHT_RE.exec(line);
+      if (m) {
+        flights.push({
+          date: m[1], flt_no: m[2], dep: m[3], arr: m[4],
+          std: m[5], sta: m[7], ac_type: m[9], ac_reg: m[10],
+          pax: parseInt(m[11], 10),
+          crew: m[12].replace(/\s+/g, " ").trim(),
+          dh: m[13] !== undefined ? parseInt(m[13], 10) : 0,
+          captain: cleanCaptain(m[14]),
+        });
+      } else if (flights.length && CAPTAIN_CONT_RE.test(line)) {
+        // Nom de commandant renvoyé sur la ligne suivante
+        const last = flights[flights.length - 1];
+        const frag = line.trim();
+        if (last.captain) {
+          const sep = last.captain.endsWith("-") ? "" : " ";
+          last.captain = cleanCaptain(last.captain + sep + frag);
+        } else {
+          last.captain = cleanCaptain(frag);
+        }
+      }
+    }
+  }
+  return flights;
+}
+
+/* ---------------------------------------------------------------------
+   5. Parsing de la feuille de journée  (= comparator.parse_feuille_journee)
+
+   La version Python s'appuie sur la détection de tableaux de pdfplumber.
+   pdf.js n'offre pas d'équivalent : les champs sont donc identifiés par
+   leur plage d'abscisse, mesurée sur la FJ « MZS V19 ». Les bornes sont
+   larges pour absorber de petites variations de gabarit.
+   --------------------------------------------------------------------- */
+
+// Plages mesurées sur la FJ « MZS V19 » : n° de vol arrivée x≈46, départ
+// x≈525, Prov. x≈168, Dest. x≈410, Type x≈213, heures x≈260 et x≈363,
+// N° Rot. x≈337. Les bornes sont volontairement disjointes pour qu'un champ
+// ne puisse pas être capté par la colonne voisine.
+const FJ_COLS = {
+  arrFlt:  [35, 80],    // Lignes (arrivée)
+  origin:  [155, 195],  // Prov.
+  acType:  [200, 245],  // Type
+  // Certaines heures sont préfixées du jour (« 26 22:55 ») : l'item commence
+  // alors plus à gauche, d'où une borne basse élargie.
+  arrTime: [246, 285],  // Heure (arrivée)
+  rotNo:   [328, 350],  // N° Rot.
+  depTime: [351, 390],  // Heure (départ)
+  dest:    [396, 436],  // Dest.
+  depFlt:  [505, 560],  // Lignes (départ)
+};
+const inCol = (x, [a, b]) => x >= a && x <= b;
+const FLT_RE = /^[A-Z]{2,3}\d{4}$/;
+const TIME_RE = /\d{2}:\d{2}/;
+
+const normalizeAcType = (raw) => raw.includes("321") ? "321" : raw.includes("319") ? "319" : "320";
+const stripTime = (raw) => { const m = TIME_RE.exec(raw || ""); return m ? m[0] : null; };
+
+function parseFeuilleJournee(pagesItems) {
+  const flights = [];
+  for (const items of pagesItems) {
+    // Regroupe les items en lignes physiques
+    const rows = new Map();
+    for (const it of items) {
+      const s = (it.str || "").trim();
+      if (!s) continue;
+      const y = Math.round(it.transform[5] * 2) / 2;
+      let key = null;
+      for (const k of rows.keys()) if (Math.abs(k - y) < 3) { key = k; break; }
+      if (key === null) { key = y; rows.set(key, []); }
+      rows.get(key).push({ x: it.transform[4], s });
+    }
+
+    for (const parts of rows.values()) {
+      parts.sort((a, b) => a.x - b.x);
+      const pick = (col, test) => {
+        const hit = parts.find((p) => inCol(p.x, FJ_COLS[col]) && (!test || test(p.s)));
+        return hit ? hit.s : "";
+      };
+
+      const rotNo = pick("rotNo", (s) => /^\d+$/.test(s));
+      const acRaw = parts.filter((p) => inCol(p.x, FJ_COLS.acType)).map((p) => p.s).join(" ");
+      if (!rotNo || !acRaw) continue;
+
+      const acType = normalizeAcType(acRaw);
+      const arrFlt = pick("arrFlt", (s) => FLT_RE.test(s));
+      const depFlt = pick("depFlt", (s) => FLT_RE.test(s));
+
+      if (arrFlt) {
+        flights.push({
+          flt_no: arrFlt,
+          dep: pick("origin", (s) => /^[A-Z]{3}$/.test(s)) || null,
+          arr: "NCE", std: null,
+          sta: stripTime(parts.filter((p) => inCol(p.x, FJ_COLS.arrTime)).map((p) => p.s).join(" ")),
+          ac_type: acType, rot_no: rotNo,
+        });
+      }
+      if (depFlt) {
+        flights.push({
+          flt_no: depFlt, dep: "NCE",
+          arr: pick("dest", (s) => /^[A-Z]{3}$/.test(s)) || null,
+          std: stripTime(parts.filter((p) => inCol(p.x, FJ_COLS.depTime)).map((p) => p.s).join(" ")),
+          sta: null, ac_type: acType, rot_no: rotNo,
+        });
+      }
+    }
+  }
+  return flights;
+}
+
+/* ---------------------------------------------------------------------
+   6. Organisation de l'allocation  (= alloc_builder.py)
+   --------------------------------------------------------------------- */
+
+const CAPACITY = { "319": 156, "320": 186, "321": 220 };
+const MONTHS = { "01":"JAN","02":"FEB","03":"MAR","04":"APR","05":"MAY","06":"JUN",
+                 "07":"JUL","08":"AUG","09":"SEP","10":"OCT","11":"NOV","12":"DEC" };
+
+function formatDate(raw) {
+  const [d, m] = (raw || "").split(".");
+  return MONTHS[m] ? `${String(parseInt(d, 10)).padStart(2, "0")} ${MONTHS[m]}` : raw;
+}
+
+function crewStr(crew, dh) {
+  const m = /FC-(\d+)\s*\/\s*CC-(\d+)/.exec((crew || "").trim());
+  return m ? `${m[1]}+${m[2]}/${dh}` : crew;
+}
+
+function classify(flights) {
+  const firstDep = flights[0].dep, lastArr = flights[flights.length - 1].arr;
+  const isBased = firstDep === "NCE" || lastArr === "NCE";
+  const newBased = isBased && firstDep !== "NCE";
+  if (isBased) return ["based", newBased];
+  const hasDep = flights.some((f) => f.dep === "NCE");
+  const hasArr = flights.some((f) => f.arr === "NCE");
+  return [(hasDep && hasArr) ? "autres_rotations" : "ferry", false];
+}
+
+function enrich(flights) {
+  return flights.map((f, i) => {
+    const prev = i > 0 ? flights[i - 1] : null;
+    const captainChanged = Boolean(prev && f.captain && prev.captain && f.captain !== prev.captain);
+    return {
+      date: f.date, flt_no: f.flt_no, dep: f.dep, arr: f.arr, std: f.std, sta: f.sta,
+      ac_reg: f.ac_reg, ac_type: f.ac_type,
+      capacity: CAPACITY[f.ac_type] ?? 0,
+      pax: f.pax, crew_str: crewStr(f.crew, f.dh),
+      captain: f.captain ?? null, crew_change_before: captainChanged,
+    };
+  });
+}
+
+function buildAllocation(flights) {
+  const empty = { date: "", based: [], autres_rotations: [], swap_refs: [], ferry: [] };
+  if (!flights.length) return empty;
+
+  const sorted = [...flights].sort((a, b) =>
+    a.std < b.std ? -1 : a.std > b.std ? 1 : a.ac_reg.localeCompare(b.ac_reg));
+
+  const byReg = new Map();
+  for (const f of sorted) {
+    if (!byReg.has(f.ac_reg)) byReg.set(f.ac_reg, []);
+    byReg.get(f.ac_reg).push(f);
+  }
+
+  const buckets = { based: [], autres_rotations: [], ferry: [] };
+  for (const reg of [...byReg.keys()].sort()) {
+    const acFlights = byReg.get(reg);
+    const [cat, newBased] = classify(acFlights);
+    buckets[cat].push({ ac_reg: reg, new_based: newBased, flights: enrich(acFlights) });
+  }
+
+  const swapRefs = buckets.autres_rotations
+    .filter((e) => e.flights[0].dep !== e.flights[e.flights.length - 1].arr)
+    .map((e) => e.ac_reg);
+
+  return {
+    date: formatDate(sorted[0].date),
+    based: buckets.based,
+    autres_rotations: buckets.autres_rotations,
+    swap_refs: swapRefs,
+    ferry: buckets.ferry,
+  };
+}
+
+/* ---------------------------------------------------------------------
+   7. Comparaison avec la feuille de journée  (= comparator.py)
+   --------------------------------------------------------------------- */
+
+function buildAllocPairs(flights) {
+  const byReg = new Map();
+  for (const f of [...flights].sort((a, b) => (a.std < b.std ? -1 : 1))) {
+    if (!byReg.has(f.ac_reg)) byReg.set(f.ac_reg, []);
+    byReg.get(f.ac_reg).push(f);
+  }
+  const pairs = new Map();
+  for (const list of byReg.values()) {
+    for (let i = 0; i < list.length - 1; i++) {
+      if (list[i].arr === "NCE" && list[i + 1].dep === "NCE") {
+        pairs.set(list[i].flt_no, list[i + 1].flt_no);
+      }
+    }
+  }
+  return pairs;
+}
+
+function compareWithFeuilleJournee(flightsAlloc, flightsFj) {
+  const arrByRot = new Map(), depByRot = new Map();
+  for (const f of flightsFj) {
+    if (!f.rot_no) continue;
+    if (f.arr === "NCE") arrByRot.set(f.rot_no, f.flt_no);
+    if (f.dep === "NCE") depByRot.set(f.rot_no, f.flt_no);
+  }
+  const fjPairs = new Map();
+  for (const [rot, arrFlt] of arrByRot) {
+    if (depByRot.has(rot)) fjPairs.set(arrFlt, depByRot.get(rot));
+  }
+
+  const allocPairs = buildAllocPairs(flightsAlloc);
+  const changed = new Set();
+  for (const [arrFlt, depAlloc] of allocPairs) {
+    const depFj = fjPairs.get(arrFlt);
+    if (depFj !== undefined && depFj !== depAlloc) {
+      changed.add(arrFlt); changed.add(depFj); changed.add(depAlloc);
+    }
+  }
+  return [...changed].sort().map((flt) => ({ flt_no: flt, color_index: 0, partial: false }));
+}
+
+/* ---------------------------------------------------------------------
+   8. Génération du document  (= docx_generator.generate_docx)
+   --------------------------------------------------------------------- */
+
+const firstNceDep = (entry) => entry.flights.find((f) => f.dep === "NCE") || null;
+
+/** Vol par lequel l'avion termine sa journée à NCE, s'il y reste.
+ *  Prendre la dernière arrivée à NCE ne suffit pas : un avion peut y arriver
+ *  puis repartir sans revenir — il ne dort alors pas sur place. Seul compte le
+ *  dernier mouvement : arrivée à NCE = night stop, départ = ailleurs. */
+function nightStop(flights) {
+  if (!flights || !flights.length) return null;
+  const last = [...flights].sort((a, b) => (a.std < b.std ? -1 : a.std > b.std ? 1 : 0))[flights.length - 1];
+  return last.arr === "NCE" ? last : null;
+}
+
+/** {ac_reg: vol de night stop} pour une liste de vols brute (une journée). */
+function nightStopsByReg(flights) {
+  const byReg = new Map();
+  for (const f of flights || []) {
+    if (!byReg.has(f.ac_reg)) byReg.set(f.ac_reg, []);
+    byReg.get(f.ac_reg).push(f);
+  }
+  const out = new Map();
+  for (const [reg, list] of byReg) {
+    const ns = nightStop(list);
+    if (ns) out.set(reg, ns);
+  }
+  return out;
+}
+
+function table0(allocData, prevFlights) {
+  const headers = ["Night Stop", "STA", "First Wave", "STD", "Stand", "Reg"];
+  const widths = [5, 1.5, 5, 1.5, 1.5, 1.5].map((c) => Math.round(c * CM));
+  const centered = new Set([1, 3, 4, 5]);
+  const based = allocData.based || [];
+
+  const prevNs = nightStopsByReg(prevFlights || []);
+
+  const rows = [tRow(headers.map((h, j) =>
+    cell(h, widths[j], { bold: true, centered: centered.has(j), fill: HDR_GRAY })))];
+
+  const body = based.length ? based : [null];
+  for (const entry of body) {
+    if (!entry) { rows.push(tRow(widths.map((w, j) => cell("", w, { centered: centered.has(j) })))); continue; }
+    const ns = prevNs.get(entry.ac_reg) || null;
+    // Sans night stop la veille, il n'y a pas de « first wave » : le premier
+    // départ ne serait pas la reprise du matin (un avion arrivé en cours de
+    // journée repartirait par exemple à 14h50).
+    const fw = ns ? firstNceDep(entry) : null;
+    const vals = [
+      ns ? `${ns.date} ${ns.flt_no} ${ns.dep} ${ns.arr}` : "",
+      ns ? stripColon(ns.sta) : "",
+      fw ? `${fw.date} ${fw.flt_no} ${fw.dep} ${fw.arr}` : "",
+      fw ? stripColon(fw.std) : "",
+      "",
+      entry.ac_reg.replace(/-/g, ""),
+    ];
+    rows.push(tRow(vals.map((v, j) => cell(v, widths[j], { centered: centered.has(j) }))));
+  }
+  return table(widths, rows);
+}
+
+function table1() {
+  const headers = ["VOL DEP", "STD", "Reg.", "PKG",
+                   "Porte embarquement (Confirmée avec ACA)", "Nombre BUS",
+                   "Heure d'embarquement (H-50min)"];
+  const widths = [2.5, 1.5, 1.5, 1.5, 4.5, 2.0, 3.0].map((c) => Math.round(c * CM));
+  const centered = new Set([1, 2, 3, 5, 6]);
+  const rows = [
+    tRow(headers.map((h, j) => cell(h, widths[j], { bold: true, centered: centered.has(j), fill: HDR_GRAY }))),
+    tRow(widths.map((w, j) => cell("", w, { centered: centered.has(j) }))),
+  ];
+  return table(widths, rows);
+}
+
+function table2(allocData) {
+  const headers = ["Night Stop", "STA", "First Wave", "STD", "Reg."];
+  const widths = [5, 1.5, 3, 1.5, 1.5].map((c) => Math.round(c * CM));
+  const centered = new Set([1, 2, 3, 4]);
+  const based = allocData.based || [];
+
+  const rows = [tRow(headers.map((h, j) =>
+    cell(h, widths[j], { bold: true, centered: centered.has(j), fill: HDR_GRAY })))];
+
+  const body = based.length ? based : [null];
+  for (const entry of body) {
+    if (!entry) { rows.push(tRow(widths.map((w, j) => cell("", w, { centered: centered.has(j) })))); continue; }
+    const ns = nightStop(entry.flights);
+    const vals = [
+      ns ? `${ns.date} ${ns.flt_no} ${ns.dep} ${ns.arr}` : "",
+      ns ? stripColon(ns.sta) : "",
+      ns ? "TBA" : "", "",
+      entry.ac_reg.replace(/-/g, ""),
+    ];
+    rows.push(tRow(vals.map((v, j) => cell(v, widths[j], { centered: centered.has(j) }))));
+  }
+  return table(widths, rows);
+}
+
+function writeSection(entries, hlMap) {
+  const out = [];
+  for (const e of entries) {
+    const label = e.ac_reg.replace(/-/g, "") + (e.new_based ? "  New based" : "");
+    out.push(paraAcLabel(label), paraText());
+    for (const f of e.flights) {
+      if (f.crew_change_before) out.push(paraCrewChange());
+      out.push(paraFlight(f, hlMap.get(f.flt_no)));
+    }
+    out.push(paraText());
+  }
+  return out;
+}
+
+function writeAutres(entries, hlMap) {
+  const out = [];
+  for (const e of entries) {
+    for (const f of e.flights) {
+      if (f.crew_change_before) out.push(paraCrewChange());
+      out.push(paraFlight(f, hlMap.get(f.flt_no)));
+    }
+    out.push(paraText());
+  }
+  return out;
+}
+
+function generateDocx(allocData, highlights, prevFlights, cancelled) {
+  const hlMap = new Map();
+  for (const h of highlights || []) {
+    hlMap.set(h.flt_no, { color: COLOR_MAP[h.color_index % 4], partial: Boolean(h.partial) });
+  }
+
+  const b = [];
+  b.push(paraText(`Operations EasyJet NCE  ${allocData.date} Toutes les heures sont en Z`, { size: 11 }));
+  b.push(paraLegend());
+  b.push(paraText());
+
+  b.push(paraText("Night Stop J / First Wave J+1 "));
+  b.push(table0(allocData, prevFlights));
+  b.push(paraText(), paraText());
+
+  b.push(paraText("Départs Remote stand :"));
+  b.push(table1());
+  b.push(paraText());
+
+  b.push(paraText("First Wave J+2 (demain soir)"));
+  b.push(table2(allocData));
+  b.push(paraText(), paraText());
+
+  b.push(paraText("Rotations de la journée + Relève équipage de nos appareils basés "));
+  b.push(paraText());
+  b.push(...writeSection(allocData.based || [], hlMap));
+
+  b.push(paraText(SEPARATOR));
+  b.push(paraText("AUTRES ROTATIONS: "));
+  b.push(paraText());
+  b.push(...writeAutres(allocData.autres_rotations || [], hlMap));
+
+  const swapRefs = allocData.swap_refs || [];
+  if (swapRefs.length) {
+    b.push(paraText(SEPARATOR));
+    b.push(paraText("SWAP:"));
+    const set = new Set(swapRefs);
+    const entries = (allocData.autres_rotations || [])
+      .filter((e) => set.has(e.ac_reg))
+      .sort((a, b2) => a.ac_reg.localeCompare(b2.ac_reg));
+    b.push(...writeAutres(entries, hlMap));
+  } else {
+    b.push(paraText("SWAP: NIL"));
+  }
+
+  if ((allocData.ferry || []).length) {
+    b.push(paraText("FERRY:"));
+    b.push(...writeAutres(allocData.ferry, hlMap));
+  } else {
+    b.push(paraText("FERRY: NIL"));
+  }
+
+  if (cancelled && cancelled.length) {
+    b.push(paraText(SEPARATOR));
+    b.push(paraText("CNL :"));
+    b.push(paraText());
+    for (const f of [...cancelled].sort((x, y) => (x.std || "") < (y.std || "") ? -1 : 1)) {
+      b.push(paraText(flightLine(f)));
+    }
+  }
+
+  const sectPr = `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>`
+    + `<w:pgMar w:top="${CM}" w:right="${2 * CM}" w:bottom="${CM}" w:left="${2 * CM}"`
+    + ` w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>`;
+
+  const document = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>${b.join("")}${sectPr}</w:body></w:document>`;
+
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>`;
+
+  const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+  const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`;
+
+  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr>
+<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="18"/><w:szCs w:val="18"/>
+</w:rPr></w:rPrDefault>
+<w:pPrDefault><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+</w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+</w:styles>`;
+
+  return makeZip([
+    { name: "[Content_Types].xml", data: contentTypes },
+    { name: "_rels/.rels", data: rels },
+    { name: "word/document.xml", data: document },
+    { name: "word/_rels/document.xml.rels", data: docRels },
+    { name: "word/styles.xml", data: styles },
+  ]);
+}
+
+
+/* ---------------------------------------------------------------------
+   9. Lecture d'un .docx  (décompression via DecompressionStream)
+   --------------------------------------------------------------------- */
+
+async function unzip(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const dec = new TextDecoder();
+  const out = {};
+  let i = 0;
+  while (i < bytes.length - 4 && dv.getUint32(i, true) === 0x04034b50) {
+    const method = dv.getUint16(i + 8, true);
+    const compSize = dv.getUint32(i + 18, true);
+    const nameLen = dv.getUint16(i + 26, true);
+    const extraLen = dv.getUint16(i + 28, true);
+    const name = dec.decode(bytes.subarray(i + 30, i + 30 + nameLen));
+    const start = i + 30 + nameLen + extraLen;
+    const raw = bytes.subarray(start, start + compSize);
+
+    if (method === 0) {
+      out[name] = dec.decode(raw);
+    } else if (method === 8) {
+      if (typeof DecompressionStream === "undefined") {
+        throw new Error("Ce navigateur ne sait pas décompresser ce .docx — utilisez Chrome, Edge, Firefox 113+ ou Safari 16.4+.");
+      }
+      const ds = new DecompressionStream("deflate-raw");
+      const stream = new Blob([raw]).stream().pipeThrough(ds);
+      out[name] = dec.decode(new Uint8Array(await new Response(stream).arrayBuffer()));
+    } else {
+      throw new Error(`Compression ZIP non gérée (méthode ${method})`);
+    }
+    i = start + compSize;
+  }
+  if (!out["word/document.xml"]) {
+    throw new Error("Ce fichier n'est pas un .docx lisible (word/document.xml introuvable)");
+  }
+  return out;
+}
+
+/* Ligne de vol telle qu'écrite par le générateur :
+   « 27.06 EJU1663 NCE HRG 0500 0915 OE-ICI 320 186 166 2+4/0 GIANNORS » */
+const DOC_FLIGHT_RE = new RegExp(
+  "^(\\d{2}\\.\\d{2})\\s+([A-Z]{2,3}\\d{4})\\s+([A-Z]{3})\\s+([A-Z]{3})\\s+" +
+  "(\\d{4})\\s+(\\d{4})\\s+([A-Z]{1,2}-[A-Z0-9]+)\\s+(3(?:19|20|21))\\s+" +
+  "(\\d+)\\s+(\\d+)\\s+(\\d+)\\+(\\d+)/(\\d+)(?:\\s+(.+))?$"
+);
+
+const unesc = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+                      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+const hhmm = (t) => `${t.slice(0, 2)}:${t.slice(2)}`;
+
+const HL_TO_INDEX = { yellow: 0, green: 1, cyan: 2, magenta: 3 };
+
+/** Extrait les vols ET les surlignages déjà présents d'une allocation .docx. */
+function parseAllocDocx(xml) {
+  // Les tableaux d'en-tête contiennent aussi des lignes de vol : on les retire
+  // pour ne lire que le corps de l'allocation.
+  const body = xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, "");
+  const flights = [];
+  const highlights = [];
+
+  for (const pm of body.matchAll(/<w:p>([\s\S]*?)<\/w:p>/g)) {
+    const runs = [...pm[1].matchAll(
+      /<w:r>\s*(?:<w:rPr>([\s\S]*?)<\/w:rPr>)?\s*<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>\s*<\/w:r>/g
+    )].map((m) => ({ props: m[1] || "", text: unesc(m[2]) }));
+
+    if (!runs.length) continue;
+    const line = runs.map((r) => r.text).join("").trim();
+    const m = DOC_FLIGHT_RE.exec(line);
+    if (!m) continue;
+
+    flights.push({
+      date: m[1], flt_no: m[2], dep: m[3], arr: m[4],
+      std: hhmm(m[5]), sta: hhmm(m[6]),
+      ac_reg: m[7], ac_type: m[8],
+      capacity: parseInt(m[9], 10), pax: parseInt(m[10], 10),
+      crew: `FC-${m[11]} / CC-${m[12]}`, dh: parseInt(m[13], 10),
+      crew_str: `${m[11]}+${m[12]}/${m[13]}`,
+      captain: m[14] ? m[14].trim() : null,
+    });
+
+    // Surlignage : couleur du premier run surligné ; « partiel » si tous les
+    // runs de la ligne ne le sont pas (seule l'immatriculation l'est).
+    const hlRuns = runs.filter((r) => /<w:highlight/.test(r.props));
+    if (hlRuns.length) {
+      const val = /<w:highlight w:val="([a-z]+)"/.exec(hlRuns[0].props);
+      const idx = val ? (HL_TO_INDEX[val[1]] ?? 0) : 0;
+      highlights.push({
+        flt_no: m[2], color_index: idx,
+        partial: hlRuns.length < runs.length,
+      });
+    }
+  }
+  return { flights, highlights };
+}
+
+/* ---------------------------------------------------------------------
+   10. Comparaison entre deux allocations  (= comparator.compare_allocs)
+   --------------------------------------------------------------------- */
+
+function findCancelled(flightsOld, flightsNew) {
+  const newNos = new Set(flightsNew.map((f) => f.flt_no));
+  return flightsOld.filter((f) => !newNos.has(f.flt_no));
+}
+
+function compareAllocs(flightsNew, flightsOld, existingHighlights, newColorIndex) {
+  const oldBy = new Map(flightsOld.map((f) => [f.flt_no, f]));
+  const newBy = new Map(flightsNew.map((f) => [f.flt_no, f]));
+  const oldPairs = buildAllocPairs(flightsOld);
+  const newPairs = buildAllocPairs(flightsNew);
+
+  const partial = new Set(), full = new Set();
+
+  // 1. Changement d'immatriculation
+  for (const [flt, nf] of newBy) {
+    const of = oldBy.get(flt);
+    if (!of || of.ac_reg === nf.ac_reg) continue;
+    if (of.dep === nf.dep && of.arr === nf.arr && of.std === nf.std) partial.add(flt);
+    else full.add(flt);
+  }
+
+  // 2. Changement de rotation — toujours la ligne entière
+  for (const [arrFlt, depNew] of newPairs) {
+    const depOld = oldPairs.get(arrFlt);
+    if (depOld !== undefined && depOld !== depNew) {
+      full.add(arrFlt); full.add(depNew); full.add(depOld);
+    }
+  }
+
+  // Une rotation modifiée prime sur un simple changement d'immat
+  for (const f of full) partial.delete(f);
+
+  const map = new Map();
+  for (const h of existingHighlights || []) map.set(h.flt_no, [h.color_index, Boolean(h.partial)]);
+  for (const f of partial) map.set(f, [newColorIndex, true]);
+  for (const f of full) map.set(f, [newColorIndex, false]);
+
+  return {
+    highlights: [...map].map(([flt_no, [color_index, p]]) => ({ flt_no, color_index, partial: p })),
+    cancelled: findCancelled(flightsOld, flightsNew),
+  };
+}
+
+/* ---------------------------------------------------------------------
+   11. Lecture des fichiers + interface
+   --------------------------------------------------------------------- */
+
+async function readPdf(file) {
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  const pagesLines = [], pagesItems = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const content = await (await pdf.getPage(i)).getTextContent();
+    pagesItems.push(content.items);
+    pagesLines.push(itemsToLines(content.items));
+  }
+  return { pagesLines, pagesItems };
+}
+
+const isDocx = (f) => /\.docx$/i.test(f.name);
+
+/** Charge une allocation, qu'elle soit en PDF ou en .docx. */
+async function readAlloc(file) {
+  if (isDocx(file)) {
+    const files = await unzip(new Uint8Array(await file.arrayBuffer()));
+    const { flights, highlights } = parseAllocDocx(files["word/document.xml"]);
+    return { flights, highlights, kind: "docx" };
+  }
+  const { pagesLines } = await readPdf(file);
+  return { flights: parseEasyjetAllocation(pagesLines), highlights: [], kind: "pdf" };
+}
+
+const MONTH_NAMES = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+function allocDateFromFlights(flights) {
+  if (!flights.length) return "";
+  const [d, m] = flights[0].date.split(".");
+  const today = new Date();
+  let year = today.getFullYear();
+  const cand = new Date(year, parseInt(m, 10) - 1, parseInt(d, 10));
+  if ((today - cand) / 86400000 > 30) year += 1;
+  return `${d}${MONTH_NAMES[parseInt(m, 10) - 1]}${String(year).slice(2)}`;
+}
+
+function download(bytes, filename) {
+  const blob = new Blob([bytes], {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
+
+const SWATCH = ["#FFF176", "#CCFF90", "#80DEEA", "#F48FB1"];
+
+document.getElementById("go").addEventListener("click", async () => {
+  const fOld  = document.getElementById("fOld").files[0];
+  const fNew  = document.getElementById("fNew").files[0];
+  const fPrev = document.getElementById("fPrev").files[0];
+  clearLog();
+
+  if (!fOld || !fNew) { log("Sélectionnez l'allocation existante et la nouvelle.", "err"); return; }
+  const btn = document.getElementById("go");
+  btn.disabled = true; btn.textContent = "Mise à jour en cours…";
+
+  try {
+    const oldA = await readAlloc(fOld);
+    if (!oldA.flights.length) throw new Error("Aucun vol lu dans l'allocation existante.");
+    log(`✓ ${oldA.flights.length} vols lus dans l'allocation existante (${oldA.kind})`, "ok");
+    if (oldA.highlights.length) {
+      log(`✓ ${oldA.highlights.length} surlignages déjà présents, conservés`, "ok");
+    }
+
+    const newA = await readAlloc(fNew);
+    if (!newA.flights.length) throw new Error("Aucun vol lu dans la nouvelle allocation.");
+    log(`✓ ${newA.flights.length} vols lus dans la nouvelle allocation (${newA.kind})`, "ok");
+
+    // Couleur suivante : on repart de la plus élevée déjà utilisée.
+    const maxIdx = oldA.highlights.reduce((m, h) => Math.max(m, h.color_index), -1);
+    const newColor = maxIdx < 0 ? 1 : (maxIdx + 1) % 4;
+    log(`<span class="swatch" style="background:${SWATCH[newColor]}"></span>`
+      + `Nouveaux changements en ${["jaune","vert","cyan","rose"][newColor]}`);
+
+    const cmp = compareAllocs(newA.flights, oldA.flights, oldA.highlights, newColor);
+    const fresh = cmp.highlights.filter((h) => h.color_index === newColor);
+    log(`✓ ${fresh.length} vols modifiés `
+      + `(${fresh.filter(h=>h.partial).length} immat seule, ${fresh.filter(h=>!h.partial).length} ligne entière)`,
+      fresh.length ? "ok" : "warn");
+    log(cmp.cancelled.length
+      ? `✓ ${cmp.cancelled.length} vol(s) annulé(s) — section CNL ajoutée`
+      : "• Aucun vol annulé", cmp.cancelled.length ? "ok" : "warn");
+
+    let prevFlights = null;
+    if (fPrev) {
+      prevFlights = parseEasyjetAllocation((await readPdf(fPrev)).pagesLines);
+      log(`✓ ${prevFlights.length} vols extraits de la veille`, "ok");
+    }
+
+    const allocData = buildAllocation(newA.flights);
+    const bytes = generateDocx(allocData, cmp.highlights, prevFlights, cmp.cancelled);
+    const name = `Allocation ${allocDateFromFlights(newA.flights)} MAJ.docx`;
+    download(bytes, name);
+    log(`✓ Document généré : ${name}`, "ok");
+  } catch (err) {
+    log("✗ " + err.message, "err");
+    console.error(err);
+  } finally {
+    btn.disabled = false; btn.textContent = "Mettre à jour l'allocation";
+  }
+});
+
+if (window.pdfjsLib) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+  const btn = document.getElementById("go");
+  btn.disabled = false; btn.textContent = "Mettre à jour l'allocation";
+} else {
+  log("✗ pdf.js n'a pas pu être chargé — vérifiez votre connexion internet.", "err");
+}
+</script>
+</body>
+</html>
